@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:path/path.dart' as p;
 import 'audio_analysis.dart';
+import 'audio_codec.dart';
 import 'models.dart';
 
 const audioExtensions = {
@@ -155,24 +156,28 @@ Future<SampleItem> analyseFile(String path, [String? root]) async {
     sizeBytes: bytes.length,
   );
   final ext = p.extension(path).toLowerCase();
-  if (ext == '.wav') {
-    final wav = decodeWav(bytes);
-    if (wav != null) {
-      sample.durationSec = wav.durationSec;
-      sample.peaks = computePeaks(wav.mono);
-      sample.loudnessDb = loudnessDb(wav.mono);
-      sample.features = featureVector(
-        wav.mono,
-        wav.sampleRate,
-        wav.durationSec,
-      );
-      final (bpm, bpmConf) = estimateBpm(wav.mono, wav.sampleRate);
-      sample.bpm = bpm;
-      sample.bpmConfidence = bpmConf;
-      final (key, keyConf) = estimateKey(wav.mono, wav.sampleRate);
-      sample.musicalKey = key;
-      sample.keyConfidence = keyConf;
-    }
+  // WAV/AIFF decode pure-Dart from the bytes already read for hashing;
+  // MP3/FLAC/M4A/OGG/AAC decode from the file via the FFmpeg sidecar.
+  // If decoding fails (e.g. FFmpeg missing), duration/features stay
+  // empty and filename heuristics below still populate BPM/key/tags.
+  final audio = isPureDartFormat(ext)
+      ? await decodeAudioBytes(bytes, ext)
+      : await decodeAudioFile(path);
+  if (audio != null) {
+    sample.durationSec = audio.durationSec;
+    sample.peaks = computePeaks(audio.mono);
+    sample.loudnessDb = loudnessDb(audio.mono);
+    sample.features = featureVector(
+      audio.mono,
+      audio.sampleRate,
+      audio.durationSec,
+    );
+    final (bpm, bpmConf) = estimateBpm(audio.mono, audio.sampleRate);
+    sample.bpm = bpm;
+    sample.bpmConfidence = bpmConf;
+    final (key, keyConf) = estimateKey(audio.mono, audio.sampleRate);
+    sample.musicalKey = key;
+    sample.keyConfidence = keyConf;
   }
   final h = heuristicsFromName(path, sample.durationSec);
   // Filename metadata wins for BPM/key when present (packs encode it).

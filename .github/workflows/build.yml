@@ -22,12 +22,34 @@ jobs:
         run: flutter config --enable-windows-desktop
       - name: Get packages
         run: flutter pub get
+      # Bundled FFmpeg sidecar (MP3/FLAC/M4A decode + encode).
+      # BtbN LGPL static build; see README for licence/attribution.
+      - name: Download FFmpeg (BtbN LGPL static)
+        shell: pwsh
+        run: |
+          $url = 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl.zip'
+          Invoke-WebRequest -Uri $url -OutFile ffmpeg.zip
+          Expand-Archive -Path ffmpeg.zip -DestinationPath ffmpeg-extract
+          $exe = Get-ChildItem -Path ffmpeg-extract -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+          if (-not $exe) { throw 'ffmpeg.exe not found in BtbN archive' }
+          New-Item -ItemType Directory -Force -Path ffmpeg-bin | Out-Null
+          Copy-Item $exe.FullName ffmpeg-bin\ffmpeg.exe
+          & ffmpeg-bin\ffmpeg.exe -version | Select-Object -First 1
+          $encoders = & ffmpeg-bin\ffmpeg.exe -hide_banner -encoders | Out-String
+          foreach ($enc in 'libmp3lame', 'flac', 'aac') {
+            if ($encoders -notmatch $enc) { throw "FFmpeg encoder missing: $enc" }
+          }
       - name: Analyse
         run: flutter analyze --no-fatal-infos
       - name: Test
+        env:
+          NOISE_FFMPEG: ${{ github.workspace }}\ffmpeg-bin\ffmpeg.exe
         run: flutter test
       - name: Build Windows
         run: flutter build windows --release
+      - name: Bundle FFmpeg beside noise.exe
+        shell: pwsh
+        run: Copy-Item ffmpeg-bin\ffmpeg.exe build/windows/x64/runner/Release/ffmpeg.exe
       - name: Package Windows zip
         shell: pwsh
         run: |
@@ -50,16 +72,45 @@ jobs:
         run: flutter config --enable-macos-desktop
       - name: Get packages
         run: flutter pub get
+      # Bundled FFmpeg sidecar (MP3/FLAC/M4A decode + encode):
+      # osxexperts static builds, arm64 + intel lipo'd universal.
+      # See README for licence/attribution.
+      - name: Download FFmpeg (osxexperts, universal)
+        run: |
+          set -euo pipefail
+          curl -fL https://www.osxexperts.net/ffmpeg80arm.zip -o ffmpeg-arm.zip
+          curl -fL https://www.osxexperts.net/ffmpeg80intel.zip -o ffmpeg-intel.zip
+          mkdir -p ffmpeg-arm ffmpeg-intel ffmpeg-bin
+          unzip -o -q ffmpeg-arm.zip -d ffmpeg-arm
+          unzip -o -q ffmpeg-intel.zip -d ffmpeg-intel
+          ARM_FF=$(find ffmpeg-arm -name ffmpeg -type f | head -1)
+          INTEL_FF=$(find ffmpeg-intel -name ffmpeg -type f | head -1)
+          test -n "$ARM_FF"
+          test -n "$INTEL_FF"
+          lipo -create "$ARM_FF" "$INTEL_FF" -output ffmpeg-bin/ffmpeg
+          chmod +x ffmpeg-bin/ffmpeg
+          lipo -info ffmpeg-bin/ffmpeg
+          ./ffmpeg-bin/ffmpeg -version | head -1
+          ENC=$(./ffmpeg-bin/ffmpeg -hide_banner -encoders)
+          case "$ENC" in *libmp3lame*) ;; *) echo "libmp3lame encoder missing"; exit 1;; esac
+          case "$ENC" in *" flac "*) ;; *) echo "flac encoder missing"; exit 1;; esac
+          case "$ENC" in *" aac "*) ;; *) echo "aac encoder missing"; exit 1;; esac
       - name: Analyse
         run: flutter analyze --no-fatal-infos
       - name: Test
+        env:
+          NOISE_FFMPEG: ${{ github.workspace }}/ffmpeg-bin/ffmpeg
         run: flutter test
       - name: Build macOS
         run: flutter build macos --release
-      - name: Ad-hoc sign and package macOS zip
+      - name: Bundle FFmpeg, ad-hoc sign and package macOS zip
         run: |
           APP=$(find build/macos/Build/Products/Release -maxdepth 1 -name "*.app" | head -1)
           echo "App: $APP"
+          mkdir -p "$APP/Contents/Resources"
+          cp ffmpeg-bin/ffmpeg "$APP/Contents/Resources/ffmpeg"
+          chmod +x "$APP/Contents/Resources/ffmpeg"
+          codesign --force --sign - "$APP/Contents/Resources/ffmpeg"
           codesign --force --deep --sign - "$APP" || true
           ditto -c -k --keepParent "$APP" noise-macos.zip
       - uses: actions/upload-artifact@v4
@@ -86,5 +137,5 @@ jobs:
           gh release delete latest --yes --cleanup-tag || true
           gh release create latest noise-windows.zip noise-macos.zip \
             --title "noise — latest build" \
-            --notes "Latest Windows + macOS builds of noise, built automatically on every push. Paid licence keys: see the Gumroad product pages. macOS: right-click the app and choose Open the first time (ad-hoc signed). Windows: SmartScreen may warn — choose More info, then Run anyway (unsigned build)." \
+            --notes "Latest Windows + macOS builds of noise, built automatically on every push. Paid licence keys: https://nails808.gumroad.com/l/noise-windows (one combined page for both platforms). Bundles FFmpeg for MP3/FLAC/M4A support. macOS: right-click the app and choose Open the first time (ad-hoc signed). Windows: SmartScreen may warn — choose More info, then Run anyway (unsigned build)." \
             --latest

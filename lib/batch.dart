@@ -1,9 +1,12 @@
 import 'dart:math' as math;
 import 'dart:typed_data';
 import 'audio_analysis.dart';
+import 'audio_codec.dart';
 
-/// Batch processing (gap 4): trim silence, normalise, convert, rename.
-/// Operates on decoded WAV audio; output is 16-bit WAV.
+/// Batch processing: trim silence, normalise, convert sample
+/// rate/mono, rename, and write WAV/MP3/FLAC/AIFF/AIF/M4A (or keep
+/// the source format). Operates on decoded PCM from any supported
+/// input format; see audio_codec.dart for decode/encode routing.
 class BatchOptions {
   bool trimSilence;
   double trimThresholdDb;
@@ -14,6 +17,9 @@ class BatchOptions {
   int? targetSampleRate;
   bool mono;
   String renamePattern; // {name} {bpm} {key} {type} {index} {pack}
+  /// 'keep' (default) preserves the source format; or one of
+  /// wav/mp3/flac/aiff/aif/m4a (ogg/aac also accepted).
+  String outputFormat;
   BatchOptions({
     this.trimSilence = false,
     this.trimThresholdDb = -50,
@@ -24,6 +30,7 @@ class BatchOptions {
     this.targetSampleRate,
     this.mono = false,
     this.renamePattern = '',
+    this.outputFormat = 'keep',
   });
 }
 
@@ -77,19 +84,15 @@ List<Float64List> resample(
   }).toList();
 }
 
-/// Process one WAV; returns (wavBytes, sampleRate).
-(Uint8List, int) processWav(WavData wav, BatchOptions opts) {
-  var channels = wav.channelData.map((c) => Float64List.fromList(c)).toList();
-  var rate = wav.sampleRate;
+/// Shared processing chain. Returns (channels, sampleRate).
+(List<Float64List>, int) _processChannels(PcmData audio, BatchOptions opts) {
+  var channels = audio.channelData.map((c) => Float64List.fromList(c)).toList();
+  var rate = audio.sampleRate;
   if (opts.trimSilence) {
     channels = trimSilence(channels, opts.trimThresholdDb);
   }
   if (opts.mono && channels.length > 1) {
-    channels = [wav.mono];
-    if (opts.trimSilence) {
-      // Re-trim mono to match channel trim length handling.
-      channels = trimSilence(channels, opts.trimThresholdDb);
-    }
+    channels = [_mixdown(channels)];
   }
   final monoNow = channels.length == 1 ? channels[0] : _mixdown(channels);
   if (opts.normaliseLoudness) {
@@ -116,6 +119,29 @@ List<Float64List> resample(
     channels = resample(channels, rate, opts.targetSampleRate!);
     rate = opts.targetSampleRate!;
   }
+  return (channels, rate);
+}
+
+/// Process one sample and encode to the chosen output format.
+/// Returns (encodedBytes, sampleRate, resolvedFormat) — the resolved
+/// format drives the output filename extension. Throws
+/// [FfmpegException] when FFmpeg is needed but unavailable/failing.
+Future<(Uint8List, int, String)> processAudio(
+  PcmData audio,
+  BatchOptions opts, {
+  String sourceFormat = 'wav',
+  AudioMetadata? metadata,
+}) async {
+  final format = resolveOutputFormat(opts.outputFormat, sourceFormat);
+  final (channels, rate) = _processChannels(audio, opts);
+  final bytes = await encodeAudio(channels, rate, format, metadata: metadata);
+  return (bytes, rate, format);
+}
+
+/// Legacy synchronous WAV-only path; returns (wavBytes, sampleRate).
+/// Prefer [processAudio] for anything format-aware.
+(Uint8List, int) processWav(WavData wav, BatchOptions opts) {
+  final (channels, rate) = _processChannels(wav, opts);
   return (encodeWav16(channels, rate), rate);
 }
 

@@ -1,9 +1,12 @@
 import 'dart:math' as math;
 import 'dart:typed_data';
 
-/// Pure-Dart WAV decoding + analysis. Non-WAV files fall back to
-/// filename heuristics in [heuristicsFromName]; analysis fields stay
-/// editable in the UI so wrong guesses are correctable and stick.
+/// Pure-Dart WAV + AIFF decoding/encoding and audio analysis.
+/// MP3/FLAC/M4A (and OGG/AAC) go through the bundled FFmpeg sidecar —
+/// see ffmpeg.dart and the unified API in audio_codec.dart. When a file
+/// cannot be decoded at all, filename heuristics in
+/// [heuristicsFromName] still apply; analysis fields stay editable in
+/// the UI so wrong guesses are correctable and stick.
 class WavData {
   final int sampleRate;
   final int channels;
@@ -11,6 +14,22 @@ class WavData {
   final List<Float64List> channelData;
   WavData(this.sampleRate, this.channels, this.mono, this.channelData);
   double get durationSec => sampleRate == 0 ? 0 : mono.length / sampleRate;
+}
+
+/// Decoded PCM audio, whatever the source container was. [WavData] is
+/// kept as the original name; new code should prefer [PcmData].
+typedef PcmData = WavData;
+
+/// Title/comment written into batch output files where the format
+/// supports metadata (ID3, Vorbis comments, MP4 atoms, WAV LIST INFO,
+/// AIFF NAME/ANNO).
+class AudioMetadata {
+  final String? title;
+  final String? comment;
+  const AudioMetadata({this.title, this.comment});
+  bool get isEmpty =>
+      (title == null || title!.isEmpty) &&
+      (comment == null || comment!.isEmpty);
 }
 
 WavData? decodeWav(Uint8List bytes) {
@@ -25,7 +44,7 @@ WavData? decodeWav(Uint8List bytes) {
     final id = tag(offset);
     final size = bd.getUint32(offset + 4, Endian.little);
     final body = offset + 8;
-    if (id == 'fmt ' && size >= 16) {
+    if (id == 'fmt ' && size >= 16 && body + 16 <= bytes.length) {
       format = bd.getUint16(body, Endian.little);
       channels = bd.getUint16(body + 2, Endian.little);
       sampleRate = bd.getUint32(body + 4, Endian.little);
@@ -35,8 +54,13 @@ WavData? decodeWav(Uint8List bytes) {
       }
     } else if (id == 'data') {
       dataStart = body;
+      // FFmpeg writing WAV to a pipe cannot seek back to patch the
+      // header, so RIFF/data sizes come out as 0xFFFFFFFF; the data
+      // simply runs to the end of the stream. Same for any chunk size
+      // that overruns the buffer.
       dataLength = math.min(size, bytes.length - body);
     }
+    if (size > bytes.length - body) break; // truncated/pipe chunk
     offset = body + size + (size.isOdd ? 1 : 0);
   }
   if (format == null ||
@@ -80,10 +104,30 @@ WavData? decodeWav(Uint8List bytes) {
   return WavData(sampleRate, channels, mono, channelData);
 }
 
-Uint8List encodeWav16(List<Float64List> channels, int sampleRate) {
+Uint8List encodeWav16(
+  List<Float64List> channels,
+  int sampleRate, {
+  AudioMetadata? metadata,
+}) {
   final ch = channels.length;
   final frames = ch == 0 ? 0 : channels[0].length;
   final dataLen = frames * ch * 2;
+  // Optional LIST INFO metadata (INAM title / ICMT comment).
+  final info = BytesBuilder();
+  void infoChunk(String id, String? value) {
+    if (value == null || value.isEmpty) return;
+    final text = [...value.codeUnits.where((c) => c < 128), 0];
+    info.add(id.codeUnits);
+    final sz = ByteData(4)..setUint32(0, text.length, Endian.little);
+    info.add(sz.buffer.asUint8List());
+    info.add(text);
+    if (text.length.isOdd) info.addByte(0);
+  }
+
+  infoChunk('INAM', metadata?.title);
+  infoChunk('ICMT', metadata?.comment);
+  final infoBytes = info.toBytes();
+  final listLen = infoBytes.isEmpty ? 0 : 12 + infoBytes.length;
   final out = BytesBuilder();
   void str(String s) => out.add(s.codeUnits);
   void u32(int v) {
@@ -97,7 +141,7 @@ Uint8List encodeWav16(List<Float64List> channels, int sampleRate) {
   }
 
   str('RIFF');
-  u32(36 + dataLen);
+  u32(36 + listLen + dataLen);
   str('WAVE');
   str('fmt ');
   u32(16);
@@ -107,6 +151,12 @@ Uint8List encodeWav16(List<Float64List> channels, int sampleRate) {
   u32(sampleRate * ch * 2);
   u16(ch * 2);
   u16(16);
+  if (infoBytes.isNotEmpty) {
+    str('LIST');
+    u32(4 + infoBytes.length);
+    str('INFO');
+    out.add(infoBytes);
+  }
   str('data');
   u32(dataLen);
   final data = ByteData(dataLen);
@@ -119,6 +169,204 @@ Uint8List encodeWav16(List<Float64List> channels, int sampleRate) {
     }
   }
   out.add(data.buffer.asUint8List());
+  return out.toBytes();
+}
+
+/// Pure-Dart AIFF/AIFC decoding: FORM/AIFF + FORM/AIFC, COMM/SSND,
+/// 8/16/24/32-bit integer (big-endian, plus AIFC 'sowt' little-endian
+/// and unsigned 'raw '), float32/64 ('fl32'/'fl64'). Compressed AIFC
+/// (IMA ADPCM, µ-law, …) returns null — the FFmpeg sidecar can still
+/// decode those via audio_codec.dart's fallback.
+PcmData? decodeAiff(Uint8List bytes) {
+  if (bytes.length < 12) return null;
+  final bd = ByteData.sublistView(bytes);
+  String tag(int o) => String.fromCharCodes(bytes.sublist(o, o + 4));
+  if (tag(0) != 'FORM') return null;
+  final formType = tag(8);
+  if (formType != 'AIFF' && formType != 'AIFC') return null;
+  var offset = 12;
+  int? channels, frames, bitsPerSample, sampleRate;
+  var compression = 'NONE';
+  int? dataStart, dataLength;
+  while (offset + 8 <= bytes.length) {
+    final id = tag(offset);
+    final size = bd.getUint32(offset + 4, Endian.big);
+    final body = offset + 8;
+    final available = math.min(size, bytes.length - body);
+    if (id == 'COMM' && available >= 18) {
+      channels = bd.getInt16(body, Endian.big);
+      frames = bd.getUint32(body + 2, Endian.big);
+      bitsPerSample = bd.getInt16(body + 6, Endian.big);
+      sampleRate = _extended80ToDouble(bd, body + 8).round();
+      if (formType == 'AIFC' && available >= 22) {
+        compression = tag(body + 18);
+      }
+    } else if (id == 'SSND' && available >= 8) {
+      final ssndOffset = bd.getUint32(body, Endian.big);
+      dataStart = body + 8 + ssndOffset;
+      dataLength = math.max(0, available - 8 - ssndOffset);
+    }
+    if (size > bytes.length - body) break; // truncated final chunk
+    offset = body + size + (size.isOdd ? 1 : 0);
+  }
+  if (channels == null ||
+      channels <= 0 ||
+      bitsPerSample == null ||
+      bitsPerSample <= 0 ||
+      sampleRate == null ||
+      sampleRate <= 0 ||
+      dataStart == null ||
+      dataLength == null ||
+      dataStart > bytes.length) {
+    return null;
+  }
+  final isFloat = compression == 'fl32' || compression == 'fl64';
+  final littleEndian = compression == 'sowt';
+  final unsigned = compression == 'raw ';
+  const intCompressions = {'NONE', 'sowt', 'twos', 'raw ', 'in24', 'in32'};
+  if (!isFloat && !intCompressions.contains(compression)) return null;
+  final bytesPerSample = isFloat
+      ? (compression == 'fl64' ? 8 : 4)
+      : (bitsPerSample / 8).ceil();
+  if (bytesPerSample == 0) return null;
+  final availableFrames = dataLength ~/ (bytesPerSample * channels);
+  final frameCount = (frames == null || frames == 0)
+      ? availableFrames
+      : math.min(frames, availableFrames);
+  final channelData = List.generate(channels, (_) => Float64List(frameCount));
+  final mono = Float64List(frameCount);
+  final endian = littleEndian ? Endian.little : Endian.big;
+  for (var f = 0; f < frameCount; f++) {
+    var sum = 0.0;
+    for (var c = 0; c < channels; c++) {
+      final pos = dataStart + (f * channels + c) * bytesPerSample;
+      double v = 0;
+      if (isFloat) {
+        v = bytesPerSample == 8
+            ? bd.getFloat64(pos, endian)
+            : bd.getFloat32(pos, endian);
+      } else if (unsigned && bitsPerSample == 8) {
+        v = (bytes[pos] - 128) / 128.0;
+      } else {
+        // Signed integer, possibly left-justified in a wider container
+        // (e.g. 20-bit in 24). Read the container, shift, scale.
+        var x = 0;
+        if (littleEndian) {
+          for (var i = bytesPerSample - 1; i >= 0; i--) {
+            x = (x << 8) | bytes[pos + i];
+          }
+        } else {
+          for (var i = 0; i < bytesPerSample; i++) {
+            x = (x << 8) | bytes[pos + i];
+          }
+        }
+        final containerBits = bytesPerSample * 8;
+        if (x & (1 << (containerBits - 1)) != 0) x -= 1 << containerBits;
+        x >>= containerBits - bitsPerSample;
+        v = x / (1 << (bitsPerSample - 1));
+      }
+      channelData[c][f] = v.clamp(-1.0, 1.0);
+      sum += channelData[c][f];
+    }
+    mono[f] = sum / channels;
+  }
+  return PcmData(sampleRate, channels, mono, channelData);
+}
+
+/// AIFF 80-bit IEEE 754 extended float (sample rate in COMM).
+double _extended80ToDouble(ByteData bd, int offset) {
+  final hi = bd.getUint32(offset, Endian.big);
+  final lo = bd.getUint32(offset + 4, Endian.big);
+  final tail = bd.getUint16(offset + 8, Endian.big);
+  final sign = (hi & 0x80000000) != 0 ? -1.0 : 1.0;
+  final exponent = (hi >> 16) & 0x7FFF;
+  if (exponent == 0) return 0;
+  // 64-bit mantissa with explicit integer bit; double precision is
+  // plenty for a sample rate.
+  final mantissa = (hi & 0xFFFF) * 281474976710656.0 + lo * 65536.0 + tail;
+  return sign *
+      mantissa /
+      9223372036854775808.0 *
+      math.pow(2, exponent - 16383);
+}
+
+Uint8List _doubleToExtended80(int value) {
+  final out = ByteData(10);
+  if (value <= 0) return out.buffer.asUint8List();
+  var exponent = 0;
+  var v = value;
+  while (v > 1) {
+    v >>= 1;
+    exponent++;
+  }
+  // mantissa = value * 2^(63 - exponent), exact via BigInt.
+  final mantissa = BigInt.from(value) << (63 - exponent);
+  out.setUint16(0, exponent + 16383, Endian.big);
+  out.setUint32(2, (mantissa >> 32).toInt(), Endian.big);
+  out.setUint32(6, (mantissa & BigInt.from(0xFFFFFFFF)).toInt(), Endian.big);
+  return out.buffer.asUint8List();
+}
+
+/// 16-bit big-endian AIFF (FORM/AIFF, COMM + SSND), with optional
+/// NAME (title) / ANNO (comment) metadata chunks.
+Uint8List encodeAiff16(
+  List<Float64List> channels,
+  int sampleRate, {
+  AudioMetadata? metadata,
+}) {
+  final ch = channels.length;
+  final frames = ch == 0 ? 0 : channels[0].length;
+  final dataLen = frames * ch * 2;
+  final body = BytesBuilder();
+  void str(String s) => body.add(s.codeUnits);
+  void u32(int v) {
+    final b = ByteData(4)..setUint32(0, v, Endian.big);
+    body.add(b.buffer.asUint8List());
+  }
+
+  void textChunk(String id, String? value) {
+    if (value == null || value.isEmpty) return;
+    final text = value.codeUnits.where((c) => c < 128).toList();
+    str(id);
+    u32(text.length);
+    body.add(text);
+    if (text.length.isOdd) body.addByte(0);
+  }
+
+  str('AIFF');
+  str('COMM');
+  u32(18);
+  final comm = ByteData(18)
+    ..setInt16(0, ch, Endian.big)
+    ..setUint32(2, frames, Endian.big)
+    ..setInt16(6, 16, Endian.big);
+  body.add(comm.buffer.asUint8List().sublist(0, 8));
+  body.add(_doubleToExtended80(sampleRate));
+  textChunk('NAME', metadata?.title);
+  textChunk('ANNO', metadata?.comment);
+  str('SSND');
+  u32(8 + dataLen);
+  u32(0); // offset
+  u32(0); // block size
+  final data = ByteData(dataLen);
+  var p = 0;
+  for (var f = 0; f < frames; f++) {
+    for (var c = 0; c < ch; c++) {
+      final v = (channels[c][f].clamp(-1.0, 1.0) * 32767).round();
+      data.setInt16(p, v, Endian.big);
+      p += 2;
+    }
+  }
+  body.add(data.buffer.asUint8List());
+  final bodyBytes = body.toBytes();
+  final out = BytesBuilder()
+    ..add('FORM'.codeUnits)
+    ..add(
+      (ByteData(
+        4,
+      )..setUint32(0, bodyBytes.length, Endian.big)).buffer.asUint8List(),
+    )
+    ..add(bodyBytes);
   return out.toBytes();
 }
 

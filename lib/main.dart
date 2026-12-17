@@ -9,6 +9,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:super_drag_and_drop/super_drag_and_drop.dart';
 import 'audio_analysis.dart';
+import 'audio_codec.dart';
 import 'batch.dart';
 import 'licence.dart';
 import 'models.dart';
@@ -72,9 +73,10 @@ class _HomePageState extends State<HomePage> {
   bool licensed = false;
   bool get trialActive => licence?.state.inTrial ?? false;
   bool get canUse => licensed || trialActive;
-  String get buyUrl => Platform.isWindows
-      ? 'https://nails808.gumroad.com/l/noise-windows'
-      : 'https://nails808.gumroad.com/l/noise-mac';
+  // Single combined licence page for both platforms (the
+  // noise-windows Gumroad product, repurposed). Parent may adjust
+  // the surviving URL after Gumroad consolidation.
+  static const buyUrl = 'https://nails808.gumroad.com/l/noise-windows';
   StreamSubscription<FileSystemEvent>? _watchSub;
   int minRating = 0;
   bool loading = true;
@@ -209,6 +211,11 @@ class _HomePageState extends State<HomePage> {
     await player.setReleaseMode(
       loopPreview ? ReleaseMode.loop : ReleaseMode.stop,
     );
+    // No extension filtering: DeviceFileSource hands the file to the
+    // OS player (Media Foundation / AVFoundation), which covers
+    // WAV/MP3/FLAC/AIFF/M4A. Tempo-sync and transpose above are
+    // playback-rate based, so pitch and tempo move together, for
+    // every format.
     await player.play(DeviceFileSource(s.path));
   }
 
@@ -362,13 +369,10 @@ class _HomePageState extends State<HomePage> {
                   const SizedBox(height: 12),
                   OutlinedButton(
                     onPressed: () async {
-                      final url = Platform.isWindows
-                          ? 'https://nails808.gumroad.com/l/noise-windows'
-                          : 'https://nails808.gumroad.com/l/noise-mac';
                       if (Platform.isMacOS) {
-                        await Process.run('open', [url]);
+                        await Process.run('open', [buyUrl]);
                       } else if (Platform.isWindows) {
-                        await Process.run('cmd', ['/c', 'start', '', url]);
+                        await Process.run('cmd', ['/c', 'start', '', buyUrl]);
                       }
                     },
                     child: const Text(
@@ -1513,6 +1517,7 @@ class _HomePageState extends State<HomePage> {
   bool bTrim = true, bPeak = false, bLoud = true, bMono = false;
   double bTargetLoud = -14;
   int? bRate;
+  String bOutputFormat = 'keep';
   final renameCtl = TextEditingController(text: '{pack}_{name}_{bpm}_{key}');
 
   Widget _batchView() {
@@ -1528,8 +1533,8 @@ class _HomePageState extends State<HomePage> {
         ),
         Text(
           'Process ${targets.length} ${checked.isEmpty ? "visible" : "checked"} '
-          'samples (WAV). Originals are never touched — output goes '
-          'to a folder you choose.',
+          'samples (WAV, MP3, FLAC, AIFF, AIF, M4A). Originals are '
+          'never touched — output goes to a folder you choose.',
           style: const TextStyle(color: kGrey),
         ),
         const SizedBox(height: 16),
@@ -1581,6 +1586,24 @@ class _HomePageState extends State<HomePage> {
             ),
           ],
         ),
+        Row(
+          children: [
+            const Text('Output format: '),
+            DropdownButton<String>(
+              value: bOutputFormat,
+              dropdownColor: kPanel,
+              items: const [
+                DropdownMenuItem(value: 'keep', child: Text('Keep original')),
+                DropdownMenuItem(value: 'wav', child: Text('WAV')),
+                DropdownMenuItem(value: 'mp3', child: Text('MP3')),
+                DropdownMenuItem(value: 'flac', child: Text('FLAC')),
+                DropdownMenuItem(value: 'aiff', child: Text('AIFF')),
+                DropdownMenuItem(value: 'm4a', child: Text('M4A')),
+              ],
+              onChanged: (v) => setState(() => bOutputFormat = v ?? 'keep'),
+            ),
+          ],
+        ),
         const SizedBox(height: 12),
         TextField(
           controller: renameCtl,
@@ -1599,21 +1622,37 @@ class _HomePageState extends State<HomePage> {
             );
             if (outDir == null) return;
             var done = 0, skipped = 0;
+            String? lastError;
+            // Originals are never overwritten, even if the output
+            // folder is the samples' own folder and the format/name
+            // would collide with a source file.
+            String canon(String path) {
+              final absolute = p.normalize(p.absolute(path));
+              return (Platform.isWindows || Platform.isMacOS)
+                  ? absolute.toLowerCase()
+                  : absolute;
+            }
+
+            final sourcePaths = targets.map((s) => canon(s.path)).toSet();
+            final writtenPaths = <String>{};
             for (var i = 0; i < targets.length; i++) {
               final s = targets[i];
-              if (p.extension(s.path).toLowerCase() != '.wav') {
-                skipped++;
-                continue;
+              if (mounted) {
+                setState(
+                  () => status = 'Batch: ${i + 1}/${targets.length} ${s.name}',
+                );
               }
               try {
-                final bytes = await File(s.path).readAsBytes();
-                final wav = decodeWav(bytes);
-                if (wav == null) {
+                final audio = await decodeAudioFile(s.path);
+                if (audio == null) {
                   skipped++;
+                  lastError =
+                      '${s.name}: could not decode '
+                      '(FFmpeg sidecar missing or file corrupt)';
                   continue;
                 }
-                final (outBytes, _) = processWav(
-                  wav,
+                final (outBytes, _, outFormat) = await processAudio(
+                  audio,
                   BatchOptions(
                     trimSilence: bTrim,
                     normalisePeak: bPeak,
@@ -1621,6 +1660,14 @@ class _HomePageState extends State<HomePage> {
                     targetLoudnessDb: bTargetLoud,
                     targetSampleRate: bRate,
                     mono: bMono,
+                    outputFormat: bOutputFormat,
+                  ),
+                  sourceFormat: formatOfPath(s.path),
+                  metadata: metadataForSample(
+                    name: s.name,
+                    tags: s.tags,
+                    bpm: s.bpm,
+                    musicalKey: s.musicalKey,
                   ),
                 );
                 final pack = lib.packById(s.packId);
@@ -1635,15 +1682,29 @@ class _HomePageState extends State<HomePage> {
                         index: i + 1,
                         pack: pack?.name ?? '',
                       );
-                await File(p.join(outDir, '$name.wav')).writeAsBytes(outBytes);
+                final ext = extensionForFormat(outFormat);
+                var outPath = p.join(outDir, '$name$ext');
+                if (sourcePaths.contains(canon(outPath))) {
+                  outPath = p.join(outDir, '$name (noise)$ext');
+                }
+                var suffix = 2;
+                while (writtenPaths.contains(canon(outPath)) ||
+                    sourcePaths.contains(canon(outPath))) {
+                  outPath = p.join(outDir, '$name (noise $suffix)$ext');
+                  suffix++;
+                }
+                await File(outPath).writeAsBytes(outBytes);
+                writtenPaths.add(canon(outPath));
                 done++;
-              } catch (_) {
+              } catch (e) {
                 skipped++;
+                lastError = '${s.name}: $e';
               }
             }
             setState(
               () => status =
-                  'Batch done: $done written, $skipped skipped (non-WAV)',
+                  'Batch done: $done written, $skipped skipped'
+                  '${skipped > 0 && lastError != null ? ' — $lastError' : ''}',
             );
           },
           child: const Text(
@@ -1710,7 +1771,7 @@ class _HomePageState extends State<HomePage> {
             child: items.isEmpty
                 ? const Center(
                     child: Text(
-                      'Analyse some WAV samples first.',
+                      'Analyse some samples first.',
                       style: TextStyle(color: kGrey),
                     ),
                   )
