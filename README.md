@@ -63,19 +63,6 @@ format.
 | M4A | ✓ FFmpeg | ✓ | ✓ AAC 256 kbps | ✓ |
 | OGG / AAC | ✓ FFmpeg | ✓ | keep-original only | platform-dependent |
 
-\* Preview plays through the operating system's audio stack
-(Media Foundation on Windows, AVFoundation on macOS), so a format
-the OS codec set lacks (e.g. AIFF on some Windows installs, FLAC on
-older Windows) may not preview even though analysis and batch work.
-
-Batch output carries metadata where the format supports it: title
-from the sample name, comment with tags/BPM/key. WAV and AIFF/AIF
-decode/encode are pure Dart (AIFF includes AIFC `sowt`
-little-endian and float32/64); MP3/FLAC/M4A/OGG/AAC use the bundled
-FFmpeg sidecar described below. If that sidecar is ever missing,
-WAV/AIFF keep working and other formats fall back to filename
-heuristics instead of crashing.
-
 ## Install
 
 noise is US$29 on Gumroad — one combined licence page for both
@@ -91,31 +78,6 @@ serial per computer — deactivate in Settings to move it.
 
 Activate with your licence key on first launch. After activation the
 app works offline, with a 7-day grace period between licence checks.
-
-## Build from source
-
-Flutter (stable), Windows + macOS desktop enabled:
-
-```sh
-flutter pub get
-flutter analyze
-flutter test
-flutter build windows --release   # on Windows
-flutter build macos --release     # on macOS
-```
-
-GitHub Actions builds both platforms on every push to `main` and
-publishes them as the rolling **latest** release.
-
-For MP3/FLAC/M4A support in a local build, either put `ffmpeg` on
-your PATH, set `NOISE_FFMPEG` to its path, or copy the binary beside
-the app executable (Windows: `ffmpeg.exe` next to `noise.exe`;
-macOS: `noise.app/Contents/Resources/ffmpeg`). CI downloads and
-bundles it automatically (below), and the format tests use it via
-`NOISE_FFMPEG` when present, skipping gracefully when it is not.
-
-The licence-verification worker is not in this repo (it holds
-deployment configuration); the app talks to the hosted worker.
 
 ## Licence
 
