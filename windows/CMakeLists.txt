@@ -2,6 +2,10 @@
 cmake_minimum_required(VERSION 3.14)
 project(noise LANGUAGES CXX)
 
+# audioplayers_windows uses <experimental/coroutine>, which newer MSVC
+# STL versions reject (STL1011) unless this deprecation is silenced.
+add_compile_definitions(_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS)
+
 # The name of the executable created for the application. Change this to change
 # the on-disk name of your application.
 set(BINARY_NAME "noise")
