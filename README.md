@@ -134,8 +134,8 @@ Builds used:
 
 - **Windows:** BtbN FFmpeg-Builds, LGPL static variant —
   https://github.com/BtbN/FFmpeg-Builds
-- **macOS:** osxexperts.net static builds (arm64 + Intel, combined
-  universal) — https://www.osxexperts.net/
+- **macOS:** Martin Riedl static builds (arm64 + Intel, combined
+  universal) — https://ffmpeg.martin-riedl.de/
 
 FFmpeg source code is available from https://ffmpeg.org/releases/
 and https://github.com/FFmpeg/FFmpeg; the build scripts for the

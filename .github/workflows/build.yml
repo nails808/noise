@@ -73,13 +73,13 @@ jobs:
       - name: Get packages
         run: flutter pub get
       # Bundled FFmpeg sidecar (MP3/FLAC/M4A decode + encode):
-      # osxexperts static builds, arm64 + intel lipo'd universal.
+      # Martin Riedl static builds (ffmpeg.martin-riedl.de), arm64 + amd64 lipo'd universal.
       # See README for licence/attribution.
-      - name: Download FFmpeg (osxexperts, universal)
+      - name: Download FFmpeg (Martin Riedl, universal)
         run: |
           set -euo pipefail
-          curl -fL https://www.osxexperts.net/ffmpeg80arm.zip -o ffmpeg-arm.zip
-          curl -fL https://www.osxexperts.net/ffmpeg80intel.zip -o ffmpeg-intel.zip
+          curl -fL https://ffmpeg.martin-riedl.de/download/macos/arm64/1789931890_9.0.2/ffmpeg.zip -o ffmpeg-arm.zip
+          curl -fL https://ffmpeg.martin-riedl.de/download/macos/amd64/1789931006_9.0.2/ffmpeg.zip -o ffmpeg-intel.zip
           mkdir -p ffmpeg-arm ffmpeg-intel ffmpeg-bin
           unzip -o -q ffmpeg-arm.zip -d ffmpeg-arm
           unzip -o -q ffmpeg-intel.zip -d ffmpeg-intel
