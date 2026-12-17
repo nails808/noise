@@ -1,0 +1,20 @@
+# Licence worker + secrets never go in the public repo
+worker/
+.test-serial
+*.env
+.env*
+
+# Flutter / Dart
+.dart_tool/
+.packages
+build/
+pubspec.lock.orig
+.flutter-plugins
+.flutter-plugins-dependencies
+*.iml
+.idea/
+.vscode/
+
+# OS
+.DS_Store
+Thumbs.db

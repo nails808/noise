@@ -1,0 +1,88 @@
+name: Build noise (Windows + macOS)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Enable Windows desktop
+        run: flutter config --enable-windows-desktop
+      - name: Get packages
+        run: flutter pub get
+      - name: Analyse
+        run: flutter analyze
+      - name: Test
+        run: flutter test
+      - name: Build Windows
+        run: flutter build windows --release
+      - name: Package Windows zip
+        shell: pwsh
+        run: |
+          Compress-Archive -Path build/windows/x64/runner/Release/* -DestinationPath noise-windows.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: noise-windows
+          path: noise-windows.zip
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Enable macOS desktop
+        run: flutter config --enable-macos-desktop
+      - name: Get packages
+        run: flutter pub get
+      - name: Analyse
+        run: flutter analyze
+      - name: Test
+        run: flutter test
+      - name: Build macOS
+        run: flutter build macos --release
+      - name: Ad-hoc sign and package macOS zip
+        run: |
+          APP=$(find build/macos/Build/Products/Release -maxdepth 1 -name "*.app" | head -1)
+          echo "App: $APP"
+          codesign --force --deep --sign - "$APP" || true
+          ditto -c -k --keepParent "$APP" noise-macos.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: noise-macos
+          path: noise-macos.zip
+
+  release:
+    needs: [build-windows, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: noise-windows
+      - uses: actions/download-artifact@v4
+        with:
+          name: noise-macos
+      - name: Publish rolling latest release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Recreate the rolling "latest" release on every push to main.
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest noise-windows.zip noise-macos.zip \
+            --title "noise — latest build" \
+            --notes "Latest Windows + macOS builds of noise, built automatically on every push. Paid licence keys: see the Gumroad product pages. macOS: right-click the app and choose Open the first time (ad-hoc signed). Windows: SmartScreen may warn — choose More info, then Run anyway (unsigned build)." \
+            --latest
